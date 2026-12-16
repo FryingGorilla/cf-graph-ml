@@ -7,10 +7,12 @@ WORKDIR /app
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-RUN pip install --no-cache-dir torch-scatter torch-sparse torch-cluster torch-spline-conv pyg-lib
+# torch-geometric/torch-scatter are no longer used (see cf_recommender/model.py)
 
 COPY . .
 
 EXPOSE 8888
 
-CMD ["jupyter", "lab", "--ip=0.0.0.0", "--port=8888", "--no-browser", "--allow-root", "--NotebookApp.token=''"]
+# Set JUPYTER_TOKEN in the environment; empty means no token (only safe
+# because compose binds the port to 127.0.0.1).
+CMD ["sh", "-c", "jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root --ServerApp.token=${JUPYTER_TOKEN:-}"]

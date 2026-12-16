@@ -22,3 +22,5 @@ Thumbs.db
 data/
 proxylist.txt
 .env
+# Trained recommender bundle (regenerate: python -m cf_recommender.train)
+models/gnn-v2/

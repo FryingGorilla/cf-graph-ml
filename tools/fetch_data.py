@@ -5,14 +5,20 @@ Collects user submissions + rating histories, derives per-(user, problem)
 interaction features, and writes partitioned Parquet files for downstream ML.
 
 Outputs (all under DATA_DIR):
-  users.csv                         – handle, user_idx, registration_time_seconds
+  users.csv                         – handle, user_index, registration_time_seconds
   interactions/part_NNN.parquet     – edge list with features
   tags.json                         – {tag_name: tag_index}
   problems.parquet                  – problem metadata
-  .progress.json                    – handles already processed (resume state)
+  .state.json                       – resume state (done handles, problem/tag
+                                      maps, next partition index)
 
 Stop at any time with Ctrl-C: in-flight edges are flushed, state is saved,
-and the next run resumes from where it left off.
+and the next run resumes from where it left off.  User/problem/tag indices
+are stable across resumes: existing users.csv indices are reused (new
+handles are appended), and the problem/tag maps are persisted in
+.state.json.  (The original version shuffled and re-indexed users on every
+run and kept the maps only in memory, so resuming silently remapped every
+index and overwrote partitions.)
 """
 
 import os
@@ -41,7 +47,8 @@ RETRY = 5
 TIMEOUT = 15
 FLUSH_EVERY = 5_000_000  # edges per parquet partition
 NUM_THREADS = 20
-PROGRESS_FILE = DATA_DIR / ".progress.json"
+STATE_FILE = DATA_DIR / ".state.json"
+LEGACY_PROGRESS_FILE = DATA_DIR / ".progress.json"
 PROXY_FAIL_LIMIT = 5  # consecutive failures before killing the thread
 
 logging.basicConfig(
@@ -123,27 +130,56 @@ def load_proxies() -> list[Optional[dict]]:
     return proxies
 
 
-def load_progress() -> set[str]:
-    """Load set of already-completed handles from disk (if any)."""
-    if not PROGRESS_FILE.exists():
-        return set()
-    try:
-        data = json.loads(PROGRESS_FILE.read_text())
-        handles = set(data.get("done_handles", []))
+def load_state(interactions_dir: Path) -> None:
+    """Restore done handles + problem/tag maps + partition index.
+
+    Refuses to resume from a legacy .progress.json alone: without the
+    maps, indices cannot be reconstructed and resuming would corrupt
+    the dataset.  Start from a fresh DATA_DIR in that case.
+    """
+    global done_handles, problem_map, tag_map, part_idx
+    if STATE_FILE.exists():
+        data = json.loads(STATE_FILE.read_text())
+        done_handles = set(data.get("done_handles", []))
+        problem_map = data.get("problem_map", {})
+        tag_map = data.get("tag_map", {})
+        part_idx = int(data.get("part_idx", 1))
         logger.info(
-            f"Resuming — {len(handles):,} users already processed, skipping them"
+            f"Resuming — {len(done_handles):,} users done, "
+            f"{len(problem_map):,} problems, {len(tag_map)} tags, next partition {part_idx}"
         )
-        return handles
-    except Exception as e:
-        logger.warning(f"Could not read progress file: {e} — starting fresh")
-        return set()
+    elif LEGACY_PROGRESS_FILE.exists() or any(interactions_dir.glob("part_*.parquet")):
+        raise SystemExit(
+            "Found existing partitions/progress but no .state.json: indices "
+            "from the previous run cannot be reconstructed, and resuming "
+            "would remap user/problem/tag indices. Move the old data aside "
+            "and start from a fresh DATA_DIR."
+        )
+    # Never overwrite an existing partition, whatever the state says.
+    existing = sorted(interactions_dir.glob("part_*.parquet"))
+    if existing:
+        highest = max(int(f.stem.split("_")[1]) for f in existing)
+        part_idx = max(part_idx, highest + 1)
 
 
-def save_progress(handles: set[str]) -> None:
-    """Persist completed handles to disk atomically."""
-    tmp = PROGRESS_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"done_handles": list(handles)}, ensure_ascii=False))
-    tmp.replace(PROGRESS_FILE)
+def save_state() -> None:
+    """Persist resume state atomically. Caller must hold flush_lock or be
+    the only writer, so maps/part_idx are consistent with flushed edges."""
+    with done_lock:
+        done_snapshot = sorted(done_handles)
+    with problem_lock:
+        problems_snapshot = dict(problem_map)
+    with tag_lock:
+        tags_snapshot = dict(tag_map)
+    payload = {
+        "done_handles": done_snapshot,
+        "problem_map": problems_snapshot,
+        "tag_map": tags_snapshot,
+        "part_idx": part_idx,
+    }
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False))
+    tmp.replace(STATE_FILE)
 
 
 def get_or_add_tag(tag: str) -> int:
@@ -165,6 +201,12 @@ def get_or_add_problem(p: dict) -> str:
                 "rating": p.get("rating"),
                 "tags": tag_indices,
             }
+        else:
+            entry = problem_map[problem_id]
+            if entry.get("rating") is None and p.get("rating") is not None:
+                entry["rating"] = p["rating"]
+            if not entry.get("tags") and p.get("tags"):
+                entry["tags"] = [get_or_add_tag(t) for t in p["tags"]]
     return problem_id
 
 
@@ -178,20 +220,32 @@ def nearest_rating_at(rating_history: list[dict], ts: int) -> Optional[int]:
     return best_rating
 
 
-def flush_edges(edges: list[dict], out_dir: Path) -> None:
+def flush_edges(edges: list[dict], out_dir: Path, handles: list[str] | None = None) -> None:
+    """Write a partition, then mark its handles done and persist state.
+
+    Handles are only marked done after their edges are on disk; marking
+    them earlier (the original behaviour) loses a user's edges if the
+    process dies before the buffer is flushed.  Caller holds flush_lock.
+    """
     global part_idx
-    if not edges:
-        return
-    t0 = time.perf_counter()
-    with part_idx_lock:
-        idx = part_idx
-        part_idx += 1
-    fname = out_dir / f"part_{idx:03d}.parquet"
-    pl.DataFrame(edges).write_parquet(fname)
-    logger.info(
-        f"[flush] {len(edges):,} edges → {fname.name} ({fmt_duration(time.perf_counter() - t0)})"
-    )
-    edges.clear()
+    if edges:
+        t0 = time.perf_counter()
+        with part_idx_lock:
+            idx = part_idx
+            part_idx += 1
+        fname = out_dir / f"part_{idx:03d}.parquet"
+        if fname.exists():
+            raise RuntimeError(f"refusing to overwrite existing partition {fname}")
+        pl.DataFrame(edges).write_parquet(fname)
+        logger.info(
+            f"[flush] {len(edges):,} edges → {fname.name} ({fmt_duration(time.perf_counter() - t0)})"
+        )
+        edges.clear()
+    if handles:
+        with done_lock:
+            done_handles.update(handles)
+        handles.clear()
+    save_state()
 
 
 # ── worker ────────────────────────────────────────────────────────────────────
@@ -221,6 +275,7 @@ def worker(
 
     name = threading.current_thread().name
     local_edges: list[dict] = []
+    local_done_handles: list[str] = []
     local_done = 0
     log_every = 50
     consecutive_failures = 0  # resets to 0 on any successful user
@@ -258,9 +313,12 @@ def worker(
             for sub in submissions:
                 if sub.get("verdict") not in handled_verdicts:
                     continue
-                if sub["problem"]["type"] != "PROGRAMMING":
+                problem = sub.get("problem") or {}
+                if problem.get("type") != "PROGRAMMING":
                     continue
-                pid = get_or_add_problem(sub["problem"])
+                if not problem.get("contestId") or not problem.get("index"):
+                    continue  # would mint a bogus ".X" problem id
+                pid = get_or_add_problem(problem)
                 problem_subs.setdefault(pid, []).append(sub)
 
             for pid, subs in problem_subs.items():
@@ -285,9 +343,8 @@ def worker(
                     }
                 )
 
-            with done_lock:
-                done_handles.add(handle)
-
+            # Marked done only when these edges are flushed to disk.
+            local_done_handles.append(handle)
             user_ok = True
 
         except Exception as e:
@@ -324,12 +381,12 @@ def worker(
 
         if len(local_edges) >= FLUSH_EVERY:
             with flush_lock:
-                flush_edges(local_edges, out_dir)
+                flush_edges(local_edges, out_dir, local_done_handles)
 
     # ── thread is exiting (queue empty, _stop set, or proxy dead) ─────────────
-    if local_edges:
+    if local_edges or local_done_handles:
         with flush_lock:
-            flush_edges(local_edges, out_dir)
+            flush_edges(local_edges, out_dir, local_done_handles)
 
     with progress_lock:
         wall = time.perf_counter() - pipeline_start_time
@@ -365,39 +422,54 @@ def main() -> None:
         f"Got {len(users_raw):,} rated users in {fmt_duration(time.perf_counter() - t0)}"
     )
 
-    random.shuffle(users_raw)
-
-    # ── 2. build user_map and save users.csv ──────────────────────────────────
+    # ── 2. stable user indices: reuse users.csv, append new handles ─────────
+    # Shuffling/re-indexing here (the original behaviour) remapped every
+    # user_index on resume, corrupting already-written partitions.
     user_map: dict[str, dict] = {}
-    rows = []
-    for idx, u in enumerate(users_raw):
+    users_csv = DATA_DIR / "users.csv"
+    if users_csv.exists():
+        existing = pl.read_csv(users_csv)
+        if "user_index" not in existing.columns and "user_idx" in existing.columns:
+            existing = existing.rename({"user_idx": "user_index"})
+        for row in existing.iter_rows(named=True):
+            user_map[row["handle"]] = {
+                "user_index": int(row["user_index"]),
+                "registration_time_seconds": int(row["registration_time_seconds"]),
+            }
+        logger.info(f"Reusing {len(user_map):,} existing user indices from users.csv")
+    next_idx = max((m["user_index"] for m in user_map.values()), default=-1) + 1
+    for u in users_raw:
         handle = u["handle"]
-        reg_ts = u["registrationTimeSeconds"]
-        user_map[handle] = {"user_idx": idx, "registration_time_seconds": reg_ts}
-        rows.append(
-            {"handle": handle, "user_idx": idx, "registration_time_seconds": reg_ts}
-        )
+        if handle not in user_map:
+            user_map[handle] = {
+                "user_index": next_idx,
+                "registration_time_seconds": u["registrationTimeSeconds"],
+            }
+            next_idx += 1
+    rows = [
+        {"handle": h, "user_index": m["user_index"],
+         "registration_time_seconds": m["registration_time_seconds"]}
+        for h, m in sorted(user_map.items(), key=lambda kv: kv[1]["user_index"])
+    ]
+    pl.DataFrame(rows).write_csv(users_csv)
+    logger.info(f"Saved {len(rows):,} users → users.csv")
 
-    t0 = time.perf_counter()
-    pl.DataFrame(rows).write_csv(DATA_DIR / "users.csv")
-    logger.info(
-        f"Saved {len(rows):,} users → users.csv ({fmt_duration(time.perf_counter() - t0)})"
-    )
-
-    # ── 3. load resume state, fill work queue ────────────────────────────────
-    done_handles = load_progress()
+    # ── 3. load resume state, fill work queue (shuffled order only) ─────────
+    load_state(interactions_dir)
+    random.shuffle(users_raw)
     users_to_process = [u for u in users_raw if u["handle"] not in done_handles]
     users_total = len(users_to_process)
 
     if not users_to_process:
         logger.info("All users already processed — nothing to do")
+        save_outputs()
         return
 
     logger.info(f"Queueing {users_total:,} users ({len(done_handles):,} skipped)")
     queue: Queue = Queue()
     for u in users_to_process:
         h = u["handle"]
-        queue.put((h, user_map[h]["user_idx"]))
+        queue.put((h, user_map[h]["user_index"]))
 
     # ── 4. start worker threads ───────────────────────────────────────────────
     n_threads = min(
@@ -434,27 +506,26 @@ def main() -> None:
         f"{users_done:,} users in {fmt_duration(wall)} ({users_done / max(wall, 1):.1f} users/s)"
     )
 
-    # ── 5. persist resume state ───────────────────────────────────────────────
-    with done_lock:
-        save_progress(done_handles)
-    logger.info(f"Progress saved ({len(done_handles):,} total done handles)")
-
+    # ── 5. persist state + outputs (also when stopped early) ────────────────
+    with flush_lock:
+        save_state()
+    logger.info(f"State saved ({len(done_handles):,} total done handles)")
+    save_outputs()
     if stopped_early:
         logger.info("Run was interrupted — restart to continue from this checkpoint")
         return
-
-    # ── 6. save tags.json ─────────────────────────────────────────────────────
-    t0 = time.perf_counter()
-    tags_path = DATA_DIR / "tags.json"
-    tags_path.write_text(json.dumps(tag_map, ensure_ascii=False, indent=2))
     logger.info(
-        f"Saved {len(tag_map)} tags → tags.json ({fmt_duration(time.perf_counter() - t0)})"
+        f"Pipeline complete ✓ — total runtime {fmt_duration(time.perf_counter() - pipeline_start_time)}"
     )
 
-    # ── 7. save problems.parquet ──────────────────────────────────────────────
+
+def save_outputs() -> None:
+    """Write tags.json + problems.parquet from the current maps."""
+    tags_path = DATA_DIR / "tags.json"
+    tags_path.write_text(json.dumps(tag_map, ensure_ascii=False, indent=2))
+    logger.info(f"Saved {len(tag_map)} tags → tags.json")
     if problem_map:
-        t0 = time.perf_counter()
-        items = list(problem_map.items())
+        items = sorted(problem_map.items(), key=lambda kv: kv[1]["idx"])
         pl.DataFrame(
             {
                 "problem_id": [pid for pid, _ in items],
@@ -463,13 +534,7 @@ def main() -> None:
                 "problem_tags": [m["tags"] for _, m in items],
             }
         ).write_parquet(DATA_DIR / "problems.parquet")
-        logger.info(
-            f"Saved {len(items):,} problems → problems.parquet "
-            f"({fmt_duration(time.perf_counter() - t0)})"
-        )
-
-    total_wall = time.perf_counter() - pipeline_start_time
-    logger.info(f"Pipeline complete ✓ — total runtime {fmt_duration(total_wall)}")
+        logger.info(f"Saved {len(items):,} problems → problems.parquet")
 
 
 if __name__ == "__main__":
