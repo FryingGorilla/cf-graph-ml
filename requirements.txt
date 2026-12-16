@@ -1,11 +1,21 @@
-dotenv
-requests
-polars
+# Core recommender (cf_recommender) + tools
+# NOTE: for CPU-only installs use the CPU wheel index, e.g.
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+# otherwise pip pulls the multi-GB CUDA build on Linux.
+torch>=2.2
 numpy
+polars
+pyarrow
+requests
+python-dotenv
+tqdm
+# Dataset upload tool only
+huggingface_hub
+# IRT training notebook only
 scikit-learn
+# Notebooks / Docker Jupyter
 jupyterlab
 notebook
 ipykernel
-huggingface_hub
-datasets
-torch-geometric
+# Tests
+pytest

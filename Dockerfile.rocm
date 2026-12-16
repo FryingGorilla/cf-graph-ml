@@ -15,14 +15,12 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-RUN apt-get update && apt-get install -y wget unzip
-RUN wget https://github.com/Looong01/pyg-rocm-build/releases/download/15/torch-2.10.0-rocm-7.1-py313-linux_x86_64.zip -O pyg-rocm-build.zip \
-    && unzip pyg-rocm-build.zip \
-    && find . -name "*.whl" -exec pip install --no-cache-dir {} + \
-    && rm -rf pyg-rocm-build*
+# torch-geometric ROCm wheels no longer needed (see cf_recommender/model.py)
 
 COPY . .
 
 EXPOSE 8888
 
-CMD ["jupyter", "lab", "--ip=0.0.0.0", "--port=8888", "--no-browser", "--allow-root", "--NotebookApp.token=''"]
+# Set JUPYTER_TOKEN in the environment; empty means no token (only safe
+# because compose binds the port to 127.0.0.1).
+CMD ["sh", "-c", "jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root --ServerApp.token=${JUPYTER_TOKEN:-}"]

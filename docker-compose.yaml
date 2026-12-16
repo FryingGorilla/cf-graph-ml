@@ -5,13 +5,15 @@ services:
       dockerfile: Dockerfile
     image: cf-graph-ml-image:dev
     ports:
-      - "8888:8888"
+      # Localhost only: Jupyter may run without a token (see Dockerfile).
+      - "127.0.0.1:8888:8888"
     volumes:
       - .:/app
     stdin_open: true
     tty: true
     environment:
       - HF_TOKEN=${HF_TOKEN:-}
+      - JUPYTER_TOKEN=${JUPYTER_TOKEN:-}
 
   app-rocm:
     <<: *base
@@ -30,5 +32,13 @@ services:
     <<: *base
     environment:
       - HF_TOKEN=${HF_TOKEN:-}
+      - JUPYTER_TOKEN=${JUPYTER_TOKEN:-}
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
