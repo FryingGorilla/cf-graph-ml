@@ -234,10 +234,21 @@ class CFRecommender(nn.Module):
         neg_idx: torch.Tensor,  # (B, N)
         margin: float = 0.0,
         reg: float = 1e-4,
+        neg_weights: torch.Tensor | None = None,
+        pos_weights: torch.Tensor | None = None,
     ) -> torch.Tensor:
         pos_score = self.score_candidates(user_emb, pos_idx.unsqueeze(1)).squeeze(1)
         neg_score = self.score_candidates(user_emb, neg_idx)
-        loss = F.softplus(-(pos_score.unsqueeze(1) - neg_score - margin)).mean()
+        pair_loss = F.softplus(-(pos_score.unsqueeze(1) - neg_score - margin))
+        if neg_weights is None and pos_weights is None:
+            loss = pair_loss.mean()
+        else:
+            weights = torch.ones_like(pair_loss)
+            if neg_weights is not None:
+                weights = weights * neg_weights
+            if pos_weights is not None:
+                weights = weights * pos_weights.unsqueeze(1)
+            loss = (weights * pair_loss).sum() / weights.sum().clamp_min(1e-9)
         reg_term = (
             user_emb.norm(2, dim=1).pow(2).mean()
             + self.problem_embeddings(pos_idx).norm(2, dim=1).pow(2).mean()

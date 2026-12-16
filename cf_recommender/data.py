@@ -13,6 +13,12 @@ import polars as pl
 import requests
 import torch
 
+from .graded import (
+    ATTEMPTED_UNSOLVED_NEGATIVE_WEIGHT,
+    UNATTEMPTED_NEGATIVE_WEIGHT,
+    positive_weight,
+)
+
 HF_BASE = "https://huggingface.co/datasets/najrum/cf-interactions/resolve/main/"
 DATA_FILES = [
     "interactions/train.parquet",
@@ -117,6 +123,7 @@ class UserHistory:
     solved: np.ndarray
     experience: np.ndarray
     features: np.ndarray  # raw columns needed to rebuild edge features per context
+    tries: np.ndarray | None = None
 
     @property
     def seen(self) -> set[int]:
@@ -135,6 +142,7 @@ def build_histories(df: pl.DataFrame, user_ids: list[int] | None = None) -> dict
             solved=group["solved"].to_numpy().astype(bool),
             experience=group["experience_years"].to_numpy().astype(np.float64),
             features=edge_features(group),
+            tries=group["tries"].cast(pl.Float64).to_numpy(),
         )
     return histories
 
@@ -219,16 +227,26 @@ def make_train_batch(
     context_size: int = 64,
     n_neg: int = 20,
     device: str = "cpu",
+    use_graded_weights: bool = False,
+    n_hard_neg: int = 5,
 ):
     """One leak-free BPR batch.
 
     Positive: a solved, rated problem from the user's latest 20% of
     interactions.  Context: interactions strictly before the positive
     (by experience), most recent ``context_size`` of them, positive excluded.
-    Negatives: unseen rated problems.
+    Negatives: unseen rated problems (weak negatives, weight
+    UNATTEMPTED_NEGATIVE_WEIGHT) plus, when ``use_graded_weights``,
+    attempted-and-unsolved rated problems from outside the context
+    (hard negatives, full weight) -- Karl's graded signal: gave-up is
+    a big negative, unattempted only a slight negative.  Positives
+    are weighted by tries, first-try only slightly above few-tries.
+    Graded weights are opt-in: at reduced scale they hurt validation
+    NDCG@50 (0.123 ungraded vs 0.110 graded / 0.119 tuned), see
+    RESULTS.md.
     Returns None if no history in the batch has a usable positive.
     """
-    kept, contexts, positives, seen_sets = [], [], [], []
+    kept, contexts, positives, seen_sets, pos_weights, hard_negs = [], [], [], [], [], []
     for hist in histories:
         pos_rows = np.where(
             hist.solved & np.array([p in rated_set for p in hist.problem_index])
@@ -247,16 +265,46 @@ def make_train_batch(
         contexts.append(ctx_rows)
         positives.append(int(hist.problem_index[pos_row]))
         seen_sets.append(hist.seen)
+        tries = hist.tries if hist.tries is not None else np.ones(len(hist.solved))
+        pos_weights.append(
+            positive_weight(True, float(tries[pos_row])) if use_graded_weights else 1.0
+        )
+        if use_graded_weights:
+            ctx_problems = set(hist.problem_index[ctx_rows].tolist())
+            hard = [
+                int(hist.problem_index[r])
+                for r in range(len(hist.problem_index))
+                if not hist.solved[r]
+                and int(hist.problem_index[r]) in rated_set
+                and int(hist.problem_index[r]) not in ctx_problems
+                and int(hist.problem_index[r]) != int(hist.problem_index[pos_row])
+            ]
+            rng.shuffle(hard)
+            hard_negs.append(hard[:n_hard_neg])
+        else:
+            hard_negs.append([])
     if not kept:
         return None
     probs, feats, mask = _context_tensors(kept, contexts, device)
     negatives = sampler.sample(rng, seen_sets, n_neg)
+    neg_weights = np.full(
+        negatives.shape,
+        UNATTEMPTED_NEGATIVE_WEIGHT if use_graded_weights else 1.0,
+        dtype=np.float32,
+    )
+    if use_graded_weights:
+        for i, hard in enumerate(hard_negs):
+            for j, problem in enumerate(hard[:n_neg]):
+                negatives[i, j] = problem
+                neg_weights[i, j] = ATTEMPTED_UNSOLVED_NEGATIVE_WEIGHT
     return {
         "context_problems": probs,
         "context_edge_feat": feats,
         "context_mask": mask,
         "pos": torch.tensor(positives, dtype=torch.long, device=device),
         "neg": torch.tensor(negatives, dtype=torch.long, device=device),
+        "neg_weights": torch.tensor(neg_weights, device=device),
+        "pos_weights": torch.tensor(pos_weights, dtype=torch.float32, device=device),
         "user_index": [h.user_index for h in kept],
     }
 

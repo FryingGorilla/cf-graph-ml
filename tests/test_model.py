@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 import polars as pl
 import torch
 
@@ -101,7 +102,7 @@ def test_train_batch_is_leak_free():
     rated = np.arange(200)
     sampler = NegativeSampler(df, rated)
     rng = np.random.default_rng(1)
-    batch = make_train_batch(histories, set(rated.tolist()), sampler, rng, n_neg=10)
+    batch = make_train_batch(histories, set(rated.tolist()), sampler, rng, n_neg=10, use_graded_weights=True)
     assert batch is not None
     for i, uid in enumerate(batch["user_index"]):
         hist = next(h for h in histories if h.user_index == uid)
@@ -110,8 +111,21 @@ def test_train_batch_is_leak_free():
         assert pos not in ctx, "positive leaked into context"
         assert pos in hist.seen
         negs = batch["neg"][i].tolist()
-        assert not (set(negs) & hist.seen), "negative is a seen problem"
         assert len(set(negs)) == len(negs)
+        # Graded negatives: unattempted = slight negative (weight 0.1),
+        # attempted-unsolved outside context = hard negative (weight 1).
+        weights = batch["neg_weights"][i].tolist()
+        unsolved_seen = {
+            int(p) for p, ok in zip(hist.problem_index, hist.solved) if not ok
+        }
+        for neg, w in zip(negs, weights):
+            assert neg not in ctx and neg != pos
+            if w == 1.0:
+                assert neg in unsolved_seen
+            else:
+                assert w == pytest.approx(0.1)
+                assert neg not in hist.seen
+        assert 0.69 <= float(batch["pos_weights"][i]) <= 1.0
 
 
 def test_temporal_split_targets_after_context():

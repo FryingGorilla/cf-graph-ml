@@ -205,6 +205,8 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out-dir", default="models/gnn-v2")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--graded-weights", action="store_true",
+                    help="graded BPR weights (hard unsolved negatives, weak unattempted); hurt validation NDCG at reduced scale, off by default")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -241,13 +243,14 @@ def main() -> None:
             batch = make_train_batch(
                 batch_h, rated_set, sampler, rng,
                 context_size=args.context_size, n_neg=args.negatives, device=args.device,
+                use_graded_weights=args.graded_weights,
             )
             if batch is None:
                 continue
             user_emb = model.encode_users(
                 batch["context_problems"], batch["context_edge_feat"], batch["context_mask"]
             )
-            loss = model.bpr_loss(user_emb, batch["pos"], batch["neg"])
+            loss = model.bpr_loss(user_emb, batch["pos"], batch["neg"], neg_weights=batch.get("neg_weights"), pos_weights=batch.get("pos_weights"))
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
