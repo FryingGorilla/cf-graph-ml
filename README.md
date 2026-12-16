@@ -34,6 +34,35 @@ python -m pytest tests -q
 
 `notebooks/gnn_recommender.ipynb` runs the same pipeline interactively.
 
+## Challenging-but-doable recommendations (solve probability)
+
+The headline recommender targets a calibrated
+**p(solve within 2 submissions) ≈ 0.70** (configurable with
+`--target-prob`).  "Within 2 submissions" matters: the dataset's
+eventual-solve label has a ~93% base rate, so p(eventual)=0.70 would
+select problems 1200+ points above the user's rating.  At
+p(within 2)=0.70, recommendations land at a median of 99 points below the
+user's rating, with mean predicted p(first try) ≈ 0.48 and
+p(eventually solve) ≈ 0.91 on held-out users.  See RESULTS.md for the
+label comparison, calibration proof, graded-signal ablation, GNN
+hybrid test and IRT correlation validation.
+
+```bash
+# Train + calibrate + evaluate on held-out test users, save bundle
+python -m cf_recommender.train_solve --data-dir data --download     --out-dir models/solve-prob
+
+# Recommend unseen problems at p(solve within 2 submissions) ~= 0.70
+python -m cf_recommender.target_recommend --bundle models/solve-prob     --handle tourist --target-prob 0.70 --k 10
+# ...or an easier/harder stretch:
+python -m cf_recommender.target_recommend --bundle models/solve-prob     --handle tourist --target-prob 0.80 --k 10
+```
+
+Outcomes are treated as a graded signal (first-try solve = big
+positive, few-tries solve = positive and close to first-try,
+attempted-and-gave-up = big negative, unattempted = only a slight
+negative in ranking/negative sampling -- never as a calibration
+label).  See `cf_recommender/graded.py`.
+
 > Note: `models/gnn/model.pt` is the old notebook checkpoint. It was trained
 > with scrambled tag features and selected by an evaluation that scored with
 > a different function than training, so it is not usable with the current
